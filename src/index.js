@@ -54,22 +54,107 @@ function toEnhancedLrc(document) {
   return output.length ? output.join("\n") : null;
 }
 
-// Quality: 3 = word sync, 2 = line sync, 1 = plain text.
-function classifyLyricsDb(body) {
-  if (typeof body !== "string" || !body.trim()) return null;
+// Detect broad writing systems so fuzzy-provider translations in a different
+// script (for example, Chinese lines appended to English lyrics) can be removed.
+// This deliberately does not attempt to distinguish languages sharing a script.
+const SCRIPT_PATTERNS = {
+  Latin: /\p{Script=Latin}/u,
+  Cyrillic: /\p{Script=Cyrillic}/u,
+  Greek: /\p{Script=Greek}/u,
+  Hebrew: /\p{Script=Hebrew}/u,
+  Arabic: /\p{Script=Arabic}/u,
+  Devanagari: /\p{Script=Devanagari}/u,
+  Thai: /\p{Script=Thai}/u,
+  Hangul: /\p{Script=Hangul}/u,
+  CJK: /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
+};
+const LETTER = /\p{L}/u;
+const LRC_PREFIX = /^\s*\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/;
+const WORD_TIMESTAMP = /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/g;
+
+function scriptCounts(text) {
+  const counts = Object.create(null);
+  for (const char of text) {
+    if (!LETTER.test(char)) continue;
+    for (const [script, pattern] of Object.entries(SCRIPT_PATTERNS)) {
+      if (pattern.test(char)) {
+        counts[script] = (counts[script] || 0) + 1;
+        break;
+      }
+    }
+  }
+  return counts;
+}
+
+function dominantScript(counts, conservative = false) {
+  const ranked = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) return null;
+  const total = ranked.reduce((sum, entry) => sum + entry[1], 0);
+  // Without a trusted comparison result, require very strong dominance.
+  // This avoids deleting legitimate verses in multilingual songs.
+  const minimumShare = conservative ? 0.80 : 0.65;
+  const minimumRatio = conservative ? 4 : 2;
+  if (ranked[0][1] / total < minimumShare) return null;
+  if (ranked[1] && ranked[0][1] / ranked[1][1] < minimumRatio) return null;
+  return ranked[0][0];
+}
+
+function lineScript(text) {
+  const counts = scriptCounts(text);
+  const ranked = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) return null;
+  const total = ranked.reduce((sum, entry) => sum + entry[1], 0);
+  // Mixed-script lines are retained. This avoids breaking legitimate code-
+  // switching or lyrics that include foreign names/phrases.
+  return ranked[0][1] / total >= 0.75 ? ranked[0][0] : null;
+}
+
+function dominantScriptForText(body) {
+  const text = body.split(/\r?\n/)
+    .map(line => line.replace(LRC_PREFIX, "").replace(WORD_TIMESTAMP, ""))
+    .join(" ");
+  return dominantScript(scriptCounts(text));
+}
+
+function removeForeignScriptTranslation(body, referenceScript = null) {
+  if (typeof body !== "string" || !body.trim()) return body;
 
   const lines = body.split(/\r?\n/);
-  const lineTimestamp = /^\s*\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/;
-  const wordTimestamp = /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/;
+  const totals = Object.create(null);
+  const lineInfo = lines.map(line => {
+    const lyricText = line.replace(LRC_PREFIX, "").replace(WORD_TIMESTAMP, "");
+    const counts = scriptCounts(lyricText);
+    for (const [script, count] of Object.entries(counts)) {
+      totals[script] = (totals[script] || 0) + count;
+    }
+    return { line, script: lineScript(lyricText) };
+  });
 
-  const lyricLines = lines.filter(line => lineTimestamp.test(line));
-  if (lyricLines.some(line => wordTimestamp.test(line))) {
-    return { text: body, quality: 3, source: "LyricsDB" };
-  }
-  if (lyricLines.length > 0) {
-    return { text: body, quality: 2, source: "LyricsDB" };
-  }
-  return { text: body, quality: 1, source: "LyricsDB" };
+  const dominant = referenceScript || dominantScript(totals, true);
+  if (!dominant) return body;
+
+  const filtered = lineInfo
+    .filter(item => item.script === null || item.script === dominant)
+    .map(item => item.line)
+    .join("\n")
+    .trim();
+
+  return filtered || body;
+}
+
+function classifyCandidateText(text, source) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const body = text.trim();
+  const lines = body.split(/\r?\n/);
+  const timestamped = lines.filter(line => LRC_PREFIX.test(line));
+  const hasWordSync = timestamped.some(line => /<\d{1,3}:\d{2}(?:\.\d{1,3})?>/.test(line));
+  const quality = hasWordSync ? 3 : timestamped.length ? 2 : 1;
+  return { text: body, quality, source };
+}
+
+// Quality: 3 = word sync, 2 = line sync, 1 = plain text.
+function classifyLyricsDb(body) {
+  return classifyCandidateText(body, "LyricsDB");
 }
 
 function textResponse(body, status = 200, source = null) {
@@ -132,7 +217,7 @@ async function fetchLrclib({ artist, title, album, duration }) {
       const lyricsDocument = parse(data.lyricsfile);
       const enhancedLrc = toEnhancedLrc(lyricsDocument);
       if (enhancedLrc) {
-        return { text: enhancedLrc, quality: 3, source: "LRCLIB" };
+        return classifyCandidateText(enhancedLrc, "LRCLIB");
       }
     } catch {
       // Malformed Lyricsfile: continue to line-level or plain lyrics.
@@ -140,11 +225,11 @@ async function fetchLrclib({ artist, title, album, duration }) {
   }
 
   if (typeof data.syncedLyrics === "string" && data.syncedLyrics.trim()) {
-    return { text: data.syncedLyrics, quality: 2, source: "LRCLIB" };
+    return classifyCandidateText(data.syncedLyrics, "LRCLIB");
   }
 
   if (typeof data.plainLyrics === "string" && data.plainLyrics.trim()) {
-    return { text: data.plainLyrics, quality: 1, source: "LRCLIB" };
+    return classifyCandidateText(data.plainLyrics, "LRCLIB");
   }
 
   return null;
@@ -179,6 +264,19 @@ export default {
       .map(result => result.value);
 
     if (candidates.length > 0) {
+      // If LRCLIB has a clear dominant writing system, use it as a reference
+      // to strip translated-script lines from LyricsDB's fuzzy-match result.
+      // Without that reference, filtering uses a much stricter threshold.
+      const lrclibCandidate = candidates.find(candidate => candidate.source === "LRCLIB");
+      const referenceScript = lrclibCandidate
+        ? dominantScriptForText(lrclibCandidate.text)
+        : null;
+      for (const candidate of candidates) {
+        candidate.text = removeForeignScriptTranslation(candidate.text, referenceScript);
+        const reclassified = classifyCandidateText(candidate.text, candidate.source);
+        if (reclassified) candidate.quality = reclassified.quality;
+      }
+
       // Prefer word sync over line sync over plain text. On equal quality,
       // prefer LRCLIB because its lookup can use album and duration.
       const sourcePriority = { LRCLIB: 0, LyricsDB: 1 };
