@@ -279,7 +279,7 @@ export default {
 
       // Prefer word sync over line sync over plain text. On equal quality,
       // prefer LRCLIB because its lookup can use album and duration.
-      const sourcePriority = { LRCLIB: 1, LyricsDB: 0 };
+      const sourcePriority = { LRCLIB: 0, LyricsDB: 1 };
       candidates.sort((a, b) =>
         b.quality - a.quality || sourcePriority[a.source] - sourcePriority[b.source]
       );
